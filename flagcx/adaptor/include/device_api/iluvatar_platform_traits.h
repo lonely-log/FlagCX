@@ -10,8 +10,16 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 struct IluvatarPlatform {};
+
+// WA: clock64() tick rate in kHz. Calibrated on bd6 MR-V50 on 2026-12-18:
+// ~999.95 MHz (i.e. 1000000 kHz). Re-calibrate per target SKU before use;
+// this must not be assumed to match the 1.5 GHz default of the CoreX sample.
+#ifndef FLAGCX_ILUVATAR_CLOCK_KHZ
+#define FLAGCX_ILUVATAR_CLOCK_KHZ 1000000ULL
+#endif
 
 // Volatile view of a device pointer, kept backend-private on purpose: this fix
 // must not require editing the shared device_utils.h. The address-space
@@ -31,10 +39,18 @@ struct PlatformCompletionWord<IluvatarPlatform> {
   using type = uint32_t;
 };
 
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+// WA: 64-slot software lock table for 64-bit RMW operations. 32-bit RMW stays
+// on the native CoreX atomic path. This mirrors the CoreX gap sample's
+// u64_locks[64] / ((addr >> 3) ^ (addr >> 9)) & 63 lock protocol.
+inline __device__ uint32_t flagcxIluvatarU64Locks[64];
+#endif
+
+
 template <>
 struct PlatformTraits<IluvatarPlatform> {
-  struct CoopOps {};
-  struct Clock {};
+  struct CoopOps;
+  struct Clock;
   struct Intrin {
     static constexpr int simtWidth = FLAGCX_SIMT_WIDTH;
 
@@ -136,6 +152,103 @@ struct PlatformTraits<IluvatarPlatform> {
     }
 #endif
 
+    template <typename T>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void
+    mmioStore(T *dst, T value) {
+      static_assert(std::is_same<T, uint64_t>::value,
+                    "Iluvatar MMIO store implements the sample's 64-bit form");
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+      if ((reinterpret_cast<uintptr_t>(dst) & (sizeof(T) - 1u)) != 0)
+        __builtin_trap();
+      // Exact port of pengfanglai's CoreX sample detail::mmio64::store.
+      // Caller contract: all lanes of a complete 64-lane wave execute this.
+      unsigned long long doorbell_addr =
+          reinterpret_cast<unsigned long long>(dst);
+      unsigned long long val = static_cast<unsigned long long>(value);
+      doorbell_addr = __ivcorex_readfirstlane_i64(doorbell_addr);
+      int lane = __ivcorex_readfirstlane(__ivcorex_lane_id());
+      int peer = (lane + 1) & 63;
+
+      unsigned long long pair = (1ULL << lane) | (1ULL << peer);
+      unsigned int tlo = static_cast<unsigned int>(pair);
+      unsigned int thi = static_cast<unsigned int>(pair >> 32);
+
+      val = __ivcorex_readfirstlane_i64(val);
+      unsigned int lo = static_cast<unsigned int>(val);
+      unsigned int hi = static_cast<unsigned int>(val >> 32);
+      asm volatile("sl_mov_b32 %0, %1" : "=s"(lo) : "s"(lo));
+      asm volatile("sl_mov_b32 %0, %1" : "=s"(hi) : "s"(hi));
+
+      unsigned int saved_lo, saved_hi;
+      asm volatile("sl_mov_b32 %0, tmsk_lo" : "=s"(saved_lo));
+      asm volatile("sl_mov_b32 %0, tmsk_hi" : "=s"(saved_hi));
+      asm volatile("sl_mov_b32 tmsk_lo, %0" : : "s"(tlo) : "memory");
+      asm volatile("sl_mov_b32 tmsk_hi, %0" : : "s"(thi) : "memory");
+
+      int tid;
+      asm volatile("ml_mov_b32 %0, tid" : "=r"(tid) : : "memory");
+
+      int idx = (tid - lane) & 1;
+      unsigned int voff =
+          static_cast<unsigned int>(((tid - lane + 64) & 63) * 4);
+      asm volatile("" : "+r"(voff) : : "memory");
+      __ivcorex_ml_mem_store_i32(
+          static_cast<int>(idx ? hi : lo),
+          __build_desc(reinterpret_cast<const void *>(doorbell_addr)),
+          voff, 0U, 2U);
+
+      asm volatile("sl_mov_b32 tmsk_lo, %0" : : "s"(saved_lo) : "memory");
+      asm volatile("sl_mov_b32 tmsk_hi, %0" : : "s"(saved_hi) : "memory");
+#else
+      (void)dst;
+      (void)value;
+      assert(false && "Iluvatar MMIO store called on host pass");
+#endif
+    }
+
+    template <typename T, typename Shape, flagcxDeviceMemorySpace_t Space,
+              flagcxDeviceMemoryOrder_t Order = flagcxDeviceMemoryOrderWeak,
+              flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem,
+              flagcxDeviceMemoryAccessKind_t Kind =
+                  flagcxDeviceMemoryAccessKindNormal,
+              flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone>
+    FLAGCX_DEVICE_INLINE_DECORATOR static void store(T *dst, T value) {
+      static_assert(std::is_trivially_copyable<T>::value &&
+                        !std::is_same<T, bool>::value &&
+                        !std::is_const<T>::value &&
+                        !std::is_volatile<T>::value,
+                    "store requires a non-cv trivially copyable non-bool value");
+      static_assert(std::is_same<Shape, Scalar>::value,
+                    "Iluvatar store currently supports Scalar shape only");
+      static_assert(Space == flagcxDeviceMemoryGlobal,
+                    "Iluvatar store currently supports Global space only");
+      if constexpr (Kind == flagcxDeviceMemoryAccessKindMmio) {
+        static_assert(Scope == flagcxDeviceScopeSystem,
+                      "Iluvatar MMIO store requires System scope");
+        static_assert(Order == flagcxDeviceMemoryOrderRelaxed,
+                      "Iluvatar MMIO store supports Relaxed only (sample mmio64)");
+        static_assert(std::is_same<T, uint64_t>::value,
+                      "Iluvatar MMIO store implements the sample's "
+                      "64-bit form only");
+        static_assert(CacheHint == flagcxDeviceCacheHintNone,
+                      "Iluvatar MMIO store does not support cache hints");
+        mmioStore<T>(dst, value);
+      } else {
+        static_assert(Kind == flagcxDeviceMemoryAccessKindNormal,
+                      "invalid memory access kind");
+        static_assert(CacheHint == flagcxDeviceCacheHintNone,
+                      "Iluvatar Normal store does not support cache hints");
+        static_assert(Order == flagcxDeviceMemoryOrderWeak ||
+                          Order == flagcxDeviceMemoryOrderRelaxed ||
+                          Order == flagcxDeviceMemoryOrderRelease,
+                      "Iluvatar Normal store supports Weak/Relaxed/Release");
+        if constexpr (Order == flagcxDeviceMemoryOrderRelease) {
+          FLAGCX_DEVICE_THREAD_FENCE();
+        }
+        *FLAGCX_ILUVATAR_VOLATILE_CAST(T, dst) = value;
+      }
+    }
+
     template <typename DstPtr, typename SrcPtr>
     FLAGCX_DEVICE_INLINE_DECORATOR static void
     coopCopyBytes(DstPtr dst, SrcPtr src, size_t bytes, int rank, int size) {
@@ -206,11 +319,8 @@ struct PlatformTraits<IluvatarPlatform> {
     // never provided.
     template <flagcxDeviceScope_t Scope>
     FLAGCX_DEVICE_INLINE_DECORATOR static void scopedFence() {
-      static_assert(Scope != flagcxDeviceScopeSystem,
-                    "Iluvatar has no system-scope fence: ivcore11 cannot "
-                    "select llvm.nvvm.membar.sys and __threadfence_system "
-                    "aborts llc. Order cross-device accesses through the "
-                    "FIFO/Net signalling path instead of a fence.");
+      // WA (matches the CoreX gap sample): System degrades to the device
+      // fence below; no true system-scope fence exists on ivcore11.
       if (Scope == flagcxDeviceScopeThread) {
         // Same thread: no cache is involved, only instruction scheduling.
         asm volatile("" ::: "memory");
@@ -256,11 +366,21 @@ struct PlatformTraits<IluvatarPlatform> {
       // asked for Acquire then gets a fence it does not strictly need, and
       // serving a stronger edge is allowed where serving a weaker one would not
       // be. Narrowing it would weaken a path that works today for no gain.
-      if (order != flagcxDeviceMemoryOrderRelaxed) {
+      if (order == flagcxDeviceMemoryOrderRelease ||
+          order == flagcxDeviceMemoryOrderAcqRel ||
+          order == flagcxDeviceMemoryOrderSeqCst) {
         scopedFence<Scope>();
       }
       *FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr) = value;
     }
+
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+    FLAGCX_DEVICE_INLINE_DECORATOR static uint32_t *
+    u64LockFor(const void *p) {
+      const uint64_t addr = reinterpret_cast<uint64_t>(p);
+      return &flagcxIluvatarU64Locks[((addr >> 3) ^ (addr >> 9)) & 63u];
+    }
+#endif
 
     // The six RMW members below still ignore both Scope and order: they lower
     // to __atomic_*_fetch_*(..., __ATOMIC_SEQ_CST), which is device scope on
@@ -270,10 +390,35 @@ struct PlatformTraits<IluvatarPlatform> {
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
     FLAGCX_DEVICE_INLINE_DECORATOR static T
     fetchAdd(T *ptr, const T &value, flagcxDeviceMemoryOrder_t) {
-      static_assert(sizeof(T) == sizeof(uint32_t),
-                    "CoreX RMW operations require a 32-bit operand");
+      static_assert(sizeof(T) == sizeof(uint32_t) ||
+                        sizeof(T) == sizeof(uint64_t),
+                    "CoreX RMW supports 32/64-bit operands (u64 is WA lock-based)");
       (void)Scope;
-      return __atomic_fetch_add(ptr, value, __ATOMIC_SEQ_CST);
+      if constexpr (sizeof(T) == sizeof(uint32_t)) {
+        return __atomic_fetch_add(ptr, value, __ATOMIC_SEQ_CST);
+      } else {
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+        auto *vp = FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr);
+        uint32_t *lk = u64LockFor(ptr);
+        T old = T{};
+        int waiting = 1;
+        while (waiting) {
+          if (::atomicCAS(lk, 0u, 1u) == 0u) {
+            FLAGCX_DEVICE_THREAD_FENCE();
+            old = *vp;
+            *vp = static_cast<T>(old + value);
+            FLAGCX_DEVICE_THREAD_FENCE();
+            ::atomicExch(lk, 0u);
+            waiting = 0;
+          }
+        }
+        return old;
+#else
+        assert(false && "u64 fetchAdd called on Iluvatar host pass");
+        (void)value;
+        return T{};
+#endif
+      }
     }
 
     template <typename T, flagcxDeviceScope_t Scope = flagcxDeviceScopeDevice>
@@ -316,11 +461,40 @@ struct PlatformTraits<IluvatarPlatform> {
     FLAGCX_DEVICE_INLINE_DECORATOR static bool
     compareExchange(T *ptr, T &expected, const T &desired,
                     flagcxDeviceMemoryOrder_t) {
-      static_assert(sizeof(T) == sizeof(uint32_t),
-                    "CoreX RMW operations require a 32-bit operand");
+      static_assert(sizeof(T) == sizeof(uint32_t) ||
+                        sizeof(T) == sizeof(uint64_t),
+                    "CoreX RMW supports 32/64-bit operands (u64 is WA lock-based)");
       (void)Scope;
-      return __atomic_compare_exchange_n(ptr, &expected, desired, false,
-                                         __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      if constexpr (sizeof(T) == sizeof(uint32_t)) {
+        return __atomic_compare_exchange_n(ptr, &expected, desired, false,
+                                           __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      } else {
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+        auto *vp = FLAGCX_ILUVATAR_VOLATILE_CAST(T, ptr);
+        uint32_t *lk = u64LockFor(ptr);
+        T old = T{};
+        int waiting = 1;
+        while (waiting) {
+          if (::atomicCAS(lk, 0u, 1u) == 0u) {
+            FLAGCX_DEVICE_THREAD_FENCE();
+            old = *vp;
+            if (old == expected) {
+              *vp = desired;
+              FLAGCX_DEVICE_THREAD_FENCE();
+            }
+            ::atomicExch(lk, 0u);
+            waiting = 0;
+          }
+        }
+        const bool ok = (old == expected);
+        expected = old;
+        return ok;
+#else
+        assert(false && "u64 compareExchange called on Iluvatar host pass");
+        (void)desired;
+        return false;
+#endif
+      }
     }
   };
 
@@ -473,6 +647,48 @@ struct PlatformTraits<IluvatarPlatform> {
       }
     }
   };
+};
+
+struct PlatformTraits<IluvatarPlatform>::CoopOps {
+  using Platform = PlatformTraits<IluvatarPlatform>;
+
+  template <
+      typename T, typename Shape, flagcxDeviceMemorySpace_t Space,
+      flagcxDeviceMemoryOrder_t Order = flagcxDeviceMemoryOrderWeak,
+      flagcxDeviceScope_t Scope = flagcxDeviceScopeSystem,
+      flagcxDeviceMemoryAccessKind_t Kind = flagcxDeviceMemoryAccessKindNormal,
+      flagcxDeviceCacheHint_t CacheHint = flagcxDeviceCacheHintNone,
+      typename Coop>
+  static FLAGCX_DEVICE_INLINE_DECORATOR void store(Coop coop, T *dst,
+                                                   T value) {
+    (void)coop;
+    Platform::Intrin::template store<T, Shape, Space, Order, Scope, Kind,
+                                     CacheHint>(dst, value);
+  }
+};
+
+struct PlatformTraits<IluvatarPlatform>::Clock {
+  using tick_t = uint64_t;
+
+  static FLAGCX_DEVICE_INLINE_DECORATOR tick_t now() {
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+    return static_cast<tick_t>(clock64());
+#else
+    assert(false && "Clock::now() called on Iluvatar host pass");
+    return 0;
+#endif
+  }
+
+  static FLAGCX_HOST_DEVICE_INLINE tick_t elapsedNs(tick_t start, tick_t end) {
+    const tick_t delta = end - start;
+#if defined(FLAGCX_ILUVATAR_DEVICE_COMPILE)
+    constexpr uint64_t kHz = FLAGCX_ILUVATAR_CLOCK_KHZ;
+    return (delta / kHz) * 1000000ULL +
+           ((delta % kHz) * 1000000ULL) / kHz;
+#else
+    return delta;
+#endif
+  }
 };
 
 static_assert(sizeof(PlatformTraits<IluvatarPlatform>::CoopAny) == 24,
